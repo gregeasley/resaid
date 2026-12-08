@@ -15,6 +15,7 @@ Reservoir engineering tools for production forecasting, decline curve analysis, 
 - **Royalty & Interest Modeling**: Working interest, net revenue interest, and royalty calculations
 - **Tax & Cost Modeling**: Severance taxes, ad valorem taxes, and fixed and variable operating costs
 - **Database Interface**: Read production from ARIES Access databases (`.mdb`/`.accdb`); experimental PhdWin TopSpeed support
+- **Mosaic .evx Input**: Read production and forecasts from Mosaic `.evx` exports (no extra dependencies)
 
 ## Installation
 
@@ -651,6 +652,41 @@ to a temporary SQLite database with pytopspeed-modernized. The converted tables
 PhdWin's integer dates and per-product layouts need preprocessing first. See
 `PhdWin_Database_Structure.md` and `PhdWin_Database_Relationships.md` for the converted
 schema.
+
+### Mosaic .evx Input
+
+`MosaicEvx` reads one or more Mosaic `.evx` exports (zipped XML) and gives production in the
+layout `decline_curve` reads, plus the Arps and ratio forecasts in the file. It needs no extra
+dependencies.
+
+```python
+from resaid import MosaicEvx, decline_curve
+
+evx = MosaicEvx(["field.evx", "rsc_1p.evx"], categories={"S7": "RSC 1P"})
+
+dca = decline_curve()
+dca.dataframe = evx.production_for_dca(through="2026-09")   # drop a partly reported month
+dca.date_col = "DATE"
+dca.uid_col = "WELL_ID"
+dca.oil_col = "OIL"
+dca.gas_col = "GAS"
+dca.water_col = "WATER"
+dca.dayson_col = "DAYSON"     # producing hours / 24
+dca.phase_col = "PHASE"       # from the entity type; only if every well is Oil or Gas
+dca.run_DCA()
+
+client = evx.arps_segments(category="PDP")   # the client's Arps segments, oilfield units
+```
+
+- Well IDs are entity names unless `well_ids={entity name: ID}` is given (e.g. Mosaic Entity
+  UUIDs from a reserve table, since `.evx` exports carry no usable UUID).
+- A commingled (group) entity with no production of its own takes the monthly sum of its
+  children's production.
+- An entity exported in more than one file is read from the first file that has it.
+- Reserve categories keep their names (`PDP`); scenario categories are codes (`S7`) unless
+  `categories` maps them.
+- `arps_segments()` columns: QI and QF in bbl/d or Mcf/d, `DI_NOMINAL` as a nominal fraction
+  per year, effective declines in percent, `SEGMENT` from 1, and the link flags as booleans.
 
 ## Performance Considerations
 

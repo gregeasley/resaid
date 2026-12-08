@@ -12,6 +12,7 @@ Classes:
     DatabaseInterface: Base class for database operations
     ARIESDatabase: Specialized interface for ARIES databases
     PhdWinDatabase: Specialized interface for PhdWin databases
+    MosaicEvx: Production and forecasts from Mosaic .evx exports
 """
 
 from ._version import __version__
@@ -22,10 +23,12 @@ __email__ = "greg@easley.dev"
 from .database import ARIESDatabase, DatabaseInterface, PhdWinDatabase
 from .dca import decline_curve, decline_solver
 from .econ import npv_calc, well_econ
+from .evx import MosaicEvx
 
 __all__ = [
     'ARIESDatabase',
     'DatabaseInterface',
+    'MosaicEvx',
     'PhdWinDatabase',
     '__version__',
     'decline_curve',

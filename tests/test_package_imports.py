@@ -25,7 +25,7 @@ def test_all_exports_importable():
 
 @pytest.mark.parametrize(
     "module_name",
-    ["resaid.dca", "resaid.econ", "resaid.database"],
+    ["resaid.dca", "resaid.econ", "resaid.database", "resaid.evx"],
 )
 def test_submodules_import(module_name: str):
     importlib.import_module(module_name)

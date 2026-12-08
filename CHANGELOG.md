@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `MosaicEvx` (`resaid.evx`): reads Mosaic `.evx` exports. `production_for_dca()` gives
+  monthly production in the `decline_curve` layout (WELL_ID, DATE, OIL, GAS, WATER, DAYSON,
+  PHASE; optional `well_ids` map and `through` month; commingled entities take their
+  children's sum), and `arps_segments()` / `ratios` give the forecasts in the file by
+  category. Several files can be read together (an entity's first copy is used). Checked
+  against a 101-entity export: same production and segments as the Mosaic forecast
+  and production exports.
+
 ## 0.4.3
 
 ### Upgrade notes
