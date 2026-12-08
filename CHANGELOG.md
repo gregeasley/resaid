@@ -10,6 +10,26 @@
   category. Several files can be read together (an entity's first copy is used). Checked
   against a 101-entity export: same production and segments as the Mosaic forecast
   and production exports.
+- `decline_curve.n_jobs` (default 1): three-phase fits run in that many worker processes
+  (-1 = every CPU). The pool is kept for the life of the process; each task carries the
+  instance's settings (no data). Run-path counts, failure counts and the run log are merged
+  back in well order. If a worker dies (e.g. out of memory), the rows are fit serially with a
+  warning. Results match a serial run to rounding (on 2,788 wells, one near-Dmin fit moved
+  0.2 %). Fewer than 2 x `n_jobs` rows run serially.
+  Workers run with one BLAS / OpenMP thread each (`single_thread_workers`: a multi-threaded
+  BLAS reserved buffers for every core in every worker and could exhaust memory).
+  `shutdown_fit_pool()` releases the workers, e.g. before a caller starts a pool of its own.
+- `decline_curve.three_phase_fit_phases` (default None = every phase with production): the
+  phases to fit in three-phase mode. A left-out major phase still starts the minor phases'
+  windows (`minor_window_from_major`). Callers that fit one phase per run no longer pay for
+  fits they discard.
+
+### Changed
+- Outlier screening computes statsmodels' `outlier_test` Bonferroni p-values directly
+  (`_bonferroni_outlier_p`) instead of through the formula API: same points kept (checked on
+  3,000 random wells), about 50x faster. statsmodels is no longer imported by `decline_curve`.
+- `vect_generate_params_three_phase` builds one task per well and phase from a single groupby
+  instead of filtering the full table per well.
 
 ## 0.4.3
 

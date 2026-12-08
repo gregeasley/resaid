@@ -204,7 +204,7 @@ def test_outlier_screening_failure_warns(monkeypatch):
     def broken_ols(*args, **kwargs):
         raise np.linalg.LinAlgError("singular")
 
-    monkeypatch.setattr(dc_mod.sm.formula, "ols", broken_ols)
+    monkeypatch.setattr(dc_mod, "_bonferroni_outlier_p", broken_ols)
     t = np.arange(24, dtype=float)
     d = _single_well(1000.0 * (1 + 0.1 * t) ** -1.0)
     with pytest.warns(UserWarning, match="Outlier screening failed"):

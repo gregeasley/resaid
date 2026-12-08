@@ -4,18 +4,26 @@ Decline curve analysis implementation (`decline_curve`).
 This module is part of the ``resaid.dca`` package; import from ``resaid.dca`` or ``resaid``.
 """
 
+import atexit
+import copy
+import hashlib
+import io
 import logging
+import os
+import pickle
 import time
 import warnings
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import cast, overload
 
 import numpy as np
 import pandas as pd
-import statsmodels.api as sm
 from dateutil.relativedelta import relativedelta
 from scipy.optimize import curve_fit, least_squares, minimize_scalar
 from scipy.signal import argrelextrema
+from scipy.stats import t as student_t
 from tqdm import tqdm
 
 from .._strict import StrictAttributes
@@ -184,7 +192,7 @@ class decline_curve(StrictAttributes):
         self.iqr_limit = 1.5
         self.min_h_b = .99
         self.max_h_b = 2.0
-        # b-factor selection (default fit): monthly data rarely pins b down, so the least-squares
+        # b-factor selection (default fit, well and type-curve parameter fits): monthly data rarely pins b down, so the least-squares
         # b tends to sit on min_h_b or max_h_b.  Among the b values (``b_prior_step`` grid) whose
         # fit is within ``b_prior_tolerance`` of the best, the one closest to ``b_prior`` is used;
         # b departs from b_prior only where the data clearly favor another value.  b_prior None =
@@ -229,6 +237,14 @@ class decline_curve(StrictAttributes):
 
         # Three-phase forecasting mode
         self.three_phase_mode = False
+        # Three-phase mode: phases to fit (subset of "OIL", "GAS", "WATER"); None fits every
+        # phase with production.  A phase left out still sets the minor phases' window start
+        # when it is the major phase (``minor_window_from_major``) but is not fit itself.
+        self.three_phase_fit_phases: list[str] | None = None
+        # Worker processes for the per-well fits (1 = in this process).  Results, run-path
+        # counts and the run log match a serial run; each worker gets a copy of this instance
+        # without its data.
+        self.n_jobs = 1
 
         if fit_method == "legacy":
             fit_method = DCA_FIT_METHOD_DEFAULT
@@ -709,52 +725,25 @@ class decline_curve(StrictAttributes):
         if span_x < 1e-15 or span_ln < 1e-15:
             return input_x, input_y
 
+        # OLS of log rate on time, then statsmodels' ``outlier_test`` (externally studentized
+        # residuals, Bonferroni-adjusted two-sided t p-values) computed directly: the formula
+        # API cost ~15 ms a call, most of the screening time.
         try:
-            regression = sm.formula.ols(
-                "data ~ x", data=pd.DataFrame({"data": ln_y, "x": vx})
-            ).fit()
-        except Exception as exc:  # noqa: BLE001 - reported; the fit keeps every point
+            bonf = _bonferroni_outlier_p(vx, ln_y)
+        except (np.linalg.LinAlgError, ValueError) as exc:
             warnings.warn(
                 f"Outlier screening failed ({exc}); the affected fit uses every point in its window.",
                 stacklevel=2,
             )
             return input_x, input_y
-
-        exog = np.asarray(regression.model.exog, dtype=float)
-        if exog.size == 0 or np.linalg.matrix_rank(exog) < exog.shape[1]:
-            return input_x, input_y
-
-        if regression.df_resid <= 0:
-            return input_x, input_y
-        if not np.all(np.isfinite(regression.params)):
-            return input_x, input_y
-        resid = np.asarray(regression.resid, dtype=float)
-        if resid.size == 0 or not np.all(np.isfinite(resid)):
-            return input_x, input_y
-
-        try:
-            test = regression.outlier_test()
-        except Exception as exc:  # noqa: BLE001 - reported; the fit keeps every point
-            warnings.warn(
-                f"Outlier screening failed ({exc}); the affected fit uses every point in its window.",
-                stacklevel=2,
-            )
-            return input_x, input_y
-
-        if len(test) != len(orig_idx):
-            if self.verbose:
-                logger.warning(
-                    "outlier_detection: outlier_test length %s != sample %s; skipping",
-                    len(test),
-                    len(orig_idx),
-                )
+        if bonf is None:
             return input_x, input_y
 
         kept_x = []
         kept_y = []
         outliers_removed = 0
-        for j, (_, row) in enumerate(test.iterrows()):
-            if row["bonf(p)"] > self.filter_bonfp:
+        for j, p_bonf in enumerate(bonf):
+            if p_bonf > self.filter_bonfp:
                 i = int(orig_idx[j])
                 kept_x.append(float(as_x[i]))
                 kept_y.append(float(as_y[i]))
@@ -1756,7 +1745,9 @@ class decline_curve(StrictAttributes):
                             sigma=weight_range,
                             absolute_sigma=True,
                         )
-                    if not self._force_t0 and self.b_prior_tolerance is not None:
+                    # b_prior applies to well fits and type-curve fits alike (t0 stays at the
+                    # start of the fit window: the peak in type-curve mode).
+                    if self.b_prior_tolerance is not None:
                         refit = self._b_prior_refit(
                             outliered_x, outliered_y, [q_max, di_int],
                             [q_min, di_min, bMin, t0Min], [q_max * 1.1, di_max, bMax, t0Max],
@@ -2086,131 +2077,70 @@ class decline_curve(StrictAttributes):
         Generate DCA parameters for each non-zero phase independently.
         This method calculates decline parameters for OIL, GAS, and WATER phases
         separately instead of using ratios from the major phase.
+
+        ``three_phase_fit_phases`` limits the phases fit; ``n_jobs`` runs the per-well fits in
+        worker processes (same results and run log as a serial run).
         """
         self.V_DCA_FAILURES = 0
         self._reset_dca_run_path_counts()
         l_start = time.time()
 
-        all_results = []
+        fit_set = None
+        if self.three_phase_fit_phases is not None:
+            fit_set = {str(p).upper() for p in self.three_phase_fit_phases}
+            unknown = fit_set - {'OIL', 'GAS', 'WATER'}
+            if unknown:
+                raise ValueError(f"three_phase_fit_phases: unknown phase(s) {sorted(unknown)}")
 
-        # Group by well to determine which phases have non-zero production for each well
-        well_phases = self._normalized_dataframe.groupby('UID').agg({
-            'NORMALIZED_OIL': 'sum',
-            'NORMALIZED_GAS': 'sum',
-            'NORMALIZED_WATER': 'sum'
-        }).reset_index()
-
-        # Calculate total number of operations for progress tracking
-        total_operations = 0
-        for _, well_row in well_phases.iterrows():
-            if well_row['NORMALIZED_OIL'] > 0:
-                total_operations += 1
-            if well_row['NORMALIZED_GAS'] > 0:
-                total_operations += 1
-            if well_row['NORMALIZED_WATER'] > 0:
-                total_operations += 1
-
-        # Initialize progress bar
-        progress_bar = tqdm(total=total_operations, desc="Processing wells (three-phase mode)", unit="well-phase")
-
-        # Determine which phases to analyze for each well
-        for _, well_row in well_phases.iterrows():
-            uid = well_row['UID']
-            phases_to_analyze = []
-
-            if well_row['NORMALIZED_OIL'] > 0:
-                phases_to_analyze.append('OIL')
-            if well_row['NORMALIZED_GAS'] > 0:
-                phases_to_analyze.append('GAS')
-            if well_row['NORMALIZED_WATER'] > 0:
-                phases_to_analyze.append('WATER')
-
-            # Get well data for this UID
-            well_data = (
-                self._normalized_dataframe[self._normalized_dataframe['UID'] == uid]
-                .sort_values('T_INDEX')
-            )
+        # One task (a one-row grouped Series) per well and phase to fit, in UID then
+        # OIL / GAS / WATER order.
+        tasks = []
+        for uid, well_data in self._normalized_dataframe.groupby('UID', sort=True):
+            well_data = well_data.sort_values('T_INDEX')
+            present = [p for p in ('OIL', 'GAS', 'WATER') if well_data[f'NORMALIZED_{p}'].sum() > 0]
+            phases_to_analyze = [p for p in present if fit_set is None or p in fit_set]
+            if not phases_to_analyze:
+                continue
 
             # The major phase's fit window start (first peak / latest regime) also starts the
             # minor phases' windows.
             major = str(well_data['MAJOR'].iloc[0]).upper() if len(well_data) else ''
             major_start_t = np.nan
             if self.minor_window_from_major and major in ('OIL', 'GAS', 'WATER') \
-                    and major in phases_to_analyze:
+                    and major in present:
                 z_major = well_data[f'NORMALIZED_{major}'].to_numpy(dtype=float)
                 major_start_t = float(well_data['T_INDEX'].iloc[self._window_start(z_major)])
 
+            zeros = [0] * len(well_data)
             for phase in phases_to_analyze:
-                # Create a temporary dataframe for this phase-well combination
-                temp_df = well_data[[
-                    'UID',
-                    'HOLE_DIRECTION',
-                    'LENGTH_NORM',
-                    'T_INDEX',
-                    f'NORMALIZED_{phase}'
-                ]].copy()
+                tasks.append(pd.Series({
+                    'UID': uid,
+                    'MAJOR': phase,
+                    'HOLE_DIRECTION': well_data['HOLE_DIRECTION'].iloc[0],
+                    'LENGTH_NORM': well_data['LENGTH_NORM'].iloc[0],
+                    'T_INDEX': well_data['T_INDEX'].tolist(),
+                    'NORMALIZED_OIL': well_data['NORMALIZED_OIL'].tolist() if phase == 'OIL' else list(zeros),
+                    'NORMALIZED_GAS': well_data['NORMALIZED_GAS'].tolist() if phase == 'GAS' else list(zeros),
+                    'NORMALIZED_WATER': well_data['NORMALIZED_WATER'].tolist() if phase == 'WATER' else list(zeros),
+                    'WINDOW_START_T': major_start_t if phase != major else np.nan,
+                }, name=0))
 
-                # Add a MAJOR column for this phase
-                temp_df['MAJOR'] = phase
-                temp_df['WINDOW_START_T'] = major_start_t if phase != major else np.nan
+        total_operations = len(tasks)
+        progress_bar = tqdm(total=total_operations, desc="Processing wells (three-phase mode)", unit="well-phase")
+        results = self._fit_rows(tasks, progress_bar)
+        progress_bar.close()
 
-                # Add dummy columns for other phases (set to 0)
-                for other_phase in ['OIL', 'GAS', 'WATER']:
-                    if other_phase != phase:
-                        temp_df[f'NORMALIZED_{other_phase}'] = 0
-
-                # Group by well characteristics
-                imploded_df = temp_df.groupby([
-                    'UID',
-                    'MAJOR',
-                    'HOLE_DIRECTION',
-                    'LENGTH_NORM'
-                ]).agg({
-                    'T_INDEX': lambda x: x.tolist(),
-                    'NORMALIZED_OIL': lambda x: x.tolist(),
-                    'NORMALIZED_GAS': lambda x: x.tolist(),
-                    'NORMALIZED_WATER': lambda x: x.tolist(),
-                    'WINDOW_START_T': 'first',
-                }).reset_index()
-
-                # Apply DCA parameters calculation
-                imploded_df = imploded_df.apply(self.dca_params, axis=1)
-
-                # Update progress bar
-                progress_bar.update(1)
-
-                # Filter out failed DCA calculations
-                imploded_df = imploded_df[imploded_df['qi'].notna()]
-
-                if len(imploded_df) > 0:
-                    # Select and rename columns
-                    phase_df = imploded_df[[
-                        'UID',
-                        'MAJOR',
-                        'LENGTH_NORM',
-                        'qi',
-                        'di',
-                        'b',
-                        't0'
-                    ]].rename(columns={
-                        'MAJOR': 'phase',
-                        'LENGTH_NORM': 'h_length'
-                    })
-
-                    # Add phase-specific columns
-                    phase_df['minor_ratio'] = 0.0  # No minor ratio in three-phase mode
-                    phase_df['water_ratio'] = 0.0  # No water ratio in three-phase mode
-
-                    all_results.append(phase_df)
-
-        # Combine all results
-        if all_results:
-            imploded_df = pd.concat(all_results, ignore_index=True)
+        cols = ['UID', 'MAJOR', 'LENGTH_NORM', 'qi', 'di', 'b', 't0']
+        ok = [r for r in results if pd.notna(r.get('qi'))]
+        if ok:
+            imploded_df = pd.DataFrame([r[cols] for r in ok]).reset_index(drop=True)
+            for c in ('qi', 'di', 'b', 't0'):
+                imploded_df[c] = pd.to_numeric(imploded_df[c])
+            imploded_df = imploded_df.rename(columns={'MAJOR': 'phase', 'LENGTH_NORM': 'h_length'})
+            imploded_df['minor_ratio'] = 0.0  # No minor ratio in three-phase mode
+            imploded_df['water_ratio'] = 0.0  # No water ratio in three-phase mode
         else:
             imploded_df = pd.DataFrame()
-
-        # Close progress bar
-        progress_bar.close()
 
         l_duration = time.time() - l_start
         successful = len(imploded_df)
@@ -2223,6 +2153,69 @@ class decline_curve(StrictAttributes):
         )
 
         self._params_dataframe = imploded_df
+
+    def _fit_rows(self, rows, progress=None):
+        """
+        ``dca_params`` on each grouped row, in order; in ``n_jobs`` worker processes when
+        ``n_jobs`` > 1 (-1 = every CPU).  Worker run-path counts, failure counts and run-log
+        text are merged back here in row order, so the result matches a serial run.
+        """
+        n_jobs = int(self.n_jobs or 1)
+        if n_jobs < 0:
+            n_jobs = os.cpu_count() or 1
+        if n_jobs <= 1 or len(rows) < 2 * n_jobs:      # a handful of rows: not worth the hand-off
+            return self._fit_rows_serial(rows, progress)
+
+        blob = pickle.dumps(self._worker_copy())
+        key = hashlib.sha1(blob).hexdigest()
+        chunk = max(1, len(rows) // (n_jobs * 8))
+        try:
+            pool = _dca_pool(n_jobs)
+            got = list(pool.map(_dca_worker_fit, [(key, blob, r) for r in rows], chunksize=chunk))
+        except BrokenProcessPool as exc:
+            # A worker died (e.g. out of memory at start-up): fit here instead.
+            _dca_pool_shutdown()
+            warnings.warn(f"resaid worker processes failed ({exc}); fitting {len(rows)} rows serially.",
+                          stacklevel=2)
+            logger.warning("resaid worker processes failed (%s); fitting serially", exc)
+            return self._fit_rows_serial(rows, progress)
+        out = []
+        log = self.STAT_FILE
+        for res, paths, adjusts, fails, text in got:
+            out.append(res)
+            for k, v in paths.items():
+                self._dca_path_counts[k] = self._dca_path_counts.get(k, 0) + v
+            for k, v in adjusts.items():
+                self._legacy_adjust_counts[k] = self._legacy_adjust_counts.get(k, 0) + v
+            self.V_DCA_FAILURES += fails
+            if text and log is not None:
+                log.write(text)
+            if progress is not None:
+                progress.update(1)
+        if log is not None:
+            log.flush()
+        return out
+
+    def _fit_rows_serial(self, rows, progress=None):
+        out = []
+        for r in rows:
+            out.append(self.dca_params(r))
+            if progress is not None:
+                progress.update(1)
+        return out
+
+    def _worker_copy(self):
+        """A picklable copy for worker processes: settings only, no data or open run log."""
+        w = copy.copy(self)
+        d = w.__dict__
+        for k, v in list(d.items()):
+            if isinstance(v, pd.DataFrame):
+                d[k] = pd.DataFrame()
+        d['_stat_file'] = None
+        d['_owns_stat_file'] = False
+        d['_stat_file_disabled'] = True
+        d['n_jobs'] = 1
+        return w
 
 
     def run_DCA(self, _verbose=False):
@@ -4597,3 +4590,98 @@ class decline_curve(StrictAttributes):
         ]]
 
         return final_df
+
+
+def _bonferroni_outlier_p(x, ln_y):
+    """
+    Bonferroni-adjusted outlier p-values of an OLS of ``ln_y`` on ``x``: statsmodels'
+    ``OLSResults.outlier_test()["bonf(p)"]`` (externally studentized residuals, two-sided t
+    p-values times n, capped at 1), computed directly (the formula API cost ~15 ms a call).
+    Returns None when the design is rank-deficient, has no residual degrees of freedom, or the
+    fit is not finite.
+    """
+    exog = np.column_stack([np.ones_like(x), x])
+    n_obs, k_par = exog.shape
+    if np.linalg.matrix_rank(exog) < k_par or n_obs - k_par <= 0:
+        return None
+    params, *_ = np.linalg.lstsq(exog, ln_y, rcond=None)
+    if not np.all(np.isfinite(params)):
+        return None
+    resid = ln_y - exog @ params
+    if resid.size == 0 or not np.all(np.isfinite(resid)):
+        return None
+    xtx_inv = np.linalg.pinv(exog.T @ exog)
+    df_ext = n_obs - k_par - 1
+    with np.errstate(divide="ignore", invalid="ignore"):
+        hat = np.einsum("ij,jk,ik->i", exog, xtx_inv, exog)
+        s_ext = np.sqrt((float(resid @ resid) - resid ** 2 / (1.0 - hat)) / df_ext)
+        t_ext = resid / (s_ext * np.sqrt(1.0 - hat))
+        return np.minimum(2.0 * student_t.sf(np.abs(t_ext), df_ext) * n_obs, 1.0)
+
+
+# --- worker processes for decline_curve.n_jobs ------------------------------------------
+# One pool per process, kept across runs (spawning workers that import pandas / scipy costs
+# seconds each); each task carries the pickled settings (a few kB), cached per worker by hash.
+_POOL = None
+_POOL_JOBS = 0
+_WORKER_DC = {}
+
+
+def single_thread_workers():
+    """
+    Worker processes inherit the environment at spawn: one BLAS / OpenMP thread each.  The fits
+    run in parallel already, and a multi-threaded BLAS reserves buffers for every core in every
+    worker, which can exhaust memory with several workers.  A value already set is kept.
+    """
+    for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(k, "1")
+
+
+def _dca_pool(n_jobs):
+    global _POOL, _POOL_JOBS
+    if _POOL is None or _POOL_JOBS != n_jobs:
+        _dca_pool_shutdown()
+        single_thread_workers()
+        _POOL = ProcessPoolExecutor(max_workers=n_jobs, initializer=_dca_worker_init)
+        _POOL_JOBS = n_jobs
+    return _POOL
+
+
+def _dca_pool_shutdown(wait=False):
+    """Stop the fit workers (they are restarted on the next parallel fit)."""
+    global _POOL, _POOL_JOBS
+    if _POOL is not None:
+        _POOL.shutdown(wait=wait, cancel_futures=True)
+    _POOL, _POOL_JOBS = None, 0
+
+
+def shutdown_fit_pool():
+    """Release the worker processes of parallel fits (n_jobs > 1) before other parallel work."""
+    _dca_pool_shutdown(wait=True)
+
+
+atexit.register(_dca_pool_shutdown)
+
+
+def _dca_worker_init():
+    warnings.simplefilter("ignore")
+
+
+def _dca_worker_fit(task):
+    """Fit one grouped row; return (row, path counts, adjust counts, failures, run-log text)."""
+    key, blob, row = task
+    dc = _WORKER_DC.get(key)
+    if dc is None:
+        _WORKER_DC.clear()
+        dc = _WORKER_DC[key] = pickle.loads(blob)
+    buf = io.StringIO()
+    object.__setattr__(dc, "_stat_file", buf)
+    dc._reset_dca_run_path_counts()
+    dc.V_DCA_FAILURES = 0
+    try:
+        res = dc.dca_params(row)
+    finally:
+        object.__setattr__(dc, "_stat_file", None)
+    paths = {k: v for k, v in dc._dca_path_counts.items() if v}
+    adjusts = {k: v for k, v in dc._legacy_adjust_counts.items() if v}
+    return res, paths, adjusts, dc.V_DCA_FAILURES, buf.getvalue()
