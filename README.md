@@ -86,10 +86,11 @@ dca.backup_decline = True
 dca.detect_step_changes = True
 dca.step_change_ratio = 1.5       # 3-month median vs prior 6-month median
 dca.step_change_min_points = 6    # months needed after the new peak to fit it
-# A newer step too short to fit (e.g. a recent workover) gets the previous regime's EUR,
-# with its IP from the current tail; larger steps (new completions) are left alone
+# A newer step too short to fit (e.g. a recent workover) is matched to the well's established
+# trend, with its IP from the current tail; larger steps (new completions) are left alone
 dca.short_regime_eur_match = True
 dca.short_regime_max_ratio = 1.25  # current rate vs previous regime peak: above = new completion
+dca.short_regime_eur_method = "trend_window"   # or "previous_regime" (before 0.4.4)
 # Three-phase mode: minor phases start their fit window where the major phase's does
 dca.minor_window_from_major = True
 
@@ -170,10 +171,24 @@ A step up too recent to fit (fewer than `step_change_min_points` months from its
 treated as a workover of the previous regime when its current rate is at most
 `short_regime_max_ratio` x that regime's peak and that regime has at least
 `step_change_min_points` producing months (so a young well's ramp is not mistaken for a
-workover). Both methods then fit the previous regime on its own months and give the new
-regime that regime's EUR (its actual production to the step's onset plus its fitted curve
-from the onset on). The IP comes from the current tail
-(`qi_tail_points`), b from the previous regime, and the decline is solved to reach the EUR.
+workover). Both fit methods then fit the previous regime on its own months and give the new
+regime an EUR target. The IP comes from the current tail (`qi_tail_points`), b from the
+previous regime's fit, and the decline is solved so production since the target's reference
+point plus the remaining volume reaches it. `short_regime_eur_method` sets the target:
+
+- `"trend_window"` (default): the well's established trend before the step. Candidate
+  windows of at least `trend_window_min_months` producing months, ending within
+  `trend_window_max_end_gap` months of the step (starts and ends at the first peak, regime
+  steps, gaps and every `trend_window_grid` months), are each fit on log rates with b fixed,
+  robustly (soft-L1, worst `trend_window_trim` share of residuals left out of the score). The
+  longest window scoring within `trend_window_tolerance` x the best (+
+  `trend_window_abs_tolerance`) is used, and its curve after the window, less production
+  since, is the remaining volume. A target beyond what the terminal decline gives uses the
+  trend's current decline; one no larger than the tail rate gets no match. An earlier
+  short-lived bump or a recovery from downtime therefore does not set the EUR. Without a
+  window (too little history), the previous-regime target is used.
+- `"previous_regime"`: the previous regime's EUR: its actual production to the step's onset
+  plus its fitted curve from the onset on (the only method before 0.4.4).
 
 If a fit fails and `backup_decline = True`, the well gets a backup decline instead:
 the last positive rate with `default_initial_decline` and `default_b_factor`. Otherwise
@@ -395,7 +410,8 @@ Inputs are checked before use, and a missing or misnamed input raises `ValueErro
   another value. `b_prior` defaults to the midpoint of `min_h_b` and `max_h_b` (about 1.5 with
   the default bounds) and must lie within them, or `run_DCA()` raises `ValueError`. Set
   `b_prior_tolerance = None` for the previous behavior: a weighted least-squares fit of all
-  four parameters. `monotone_two_step` and type-curve fits do not use these settings.
+  four parameters. Type-curve parameter fits use these settings too (with `t0` at the peak);
+  `monotone_two_step` does not.
 - `MIN_DECLINE_RATE`: terminal decline, nominal per month (default 8%/yr)
 - `GAS_CUTOFF`: GOR (Mcf/bbl) above which a well's major phase is GAS (default 3.2)
 - `STANDARD_LENGTH`: lateral length that horizontal wells are normalized to (default 5,280 ft)
@@ -412,6 +428,19 @@ Inputs are checked before use, and a missing or misnamed input raises `ValueErro
   `step_change_min_points`: step-change (restim) detection (defaults `True`, 1.5, 6, 3, 6)
 - `short_regime_eur_match`, `short_regime_max_ratio`: EUR match for a step too recent to fit
   (defaults `True`, 1.25)
+- `short_regime_eur_method`: `"trend_window"` (default) or `"previous_regime"`, with
+  `trend_window_min_months`, `trend_window_max_end_gap`, `trend_window_tolerance`,
+  `trend_window_abs_tolerance`, `trend_window_trim` and `trend_window_grid` (defaults 24, 36,
+  1.25, 0.02, 0.10, 12); see Fit Methods
+- `three_phase_fit_phases`: in three-phase mode, the phases to fit, e.g. `["OIL"]` (default
+  `None`: every phase with production). A major phase left out still sets the minor phases'
+  window start.
+- `n_jobs`: worker processes for three-phase fits (default 1; -1 = every CPU); see
+  Performance Considerations
+
+Invalid fit settings (`b_prior` outside the b bounds, a non-positive `b_prior_step`, a
+negative `b_prior_tolerance`, an unknown `short_regime_eur_method`) raise `ValueError` when
+`run_DCA()` starts.
 
 ### Economic Parameters
 
@@ -692,6 +721,15 @@ client = evx.arps_segments(category="PDP")   # the client's Arps segments, oilfi
 
 - **Large Datasets**: Fitting is per well. Progress bars (tqdm, on stderr) show progress.
 - **Three-Phase Mode**: Fits three curves per well, so it takes roughly three times as long.
+  `three_phase_fit_phases` skips phases you do not need.
+- **Parallel Fits**: `dca.n_jobs = 4` (or -1 for every CPU) runs three-phase fits in worker
+  processes; ratio-mode fits run in this process. Results, run-path counts, the run log and
+  any fallback warnings match a serial run. Fewer than 2 x `n_jobs` fits run serially. The
+  workers are kept for the life of the process and use one BLAS/OpenMP thread each; call
+  `shutdown_fit_pool()` (`from resaid.dca.decline_curve import shutdown_fit_pool`) to release
+  them, e.g. before starting your own process pool. If a worker dies (e.g. out of memory),
+  the fits are rerun serially with a warning. On Windows, run parallel fits under
+  `if __name__ == "__main__":`.
 - **Verbose Output**: `run_DCA(_verbose=True)` logs per-well filtering details (via `logging`)
   and step messages to the run log. It is useful for diagnosing individual wells.
 
@@ -717,8 +755,7 @@ versions (the stub version follows the library version), e.g. for pandas 3.0 and
 conda install -c conda-forge "pandas-stubs=3.0" "scipy-stubs=1.18" types-python-dateutil
 ```
 
-The test suite passes on pandas 2.3 and 3.0 (NumPy 2.3/2.5, SciPy 1.16/1.18, statsmodels
-0.14/0.15).
+The test suite passes on pandas 2.3 and 3.0 (NumPy 2.3/2.5, SciPy 1.16/1.18).
 
 basedpyright reports no errors in the repository (package, tests and scripts), and CI
 runs the tests on pandas 3 and on pandas 2.3.

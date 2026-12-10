@@ -241,8 +241,8 @@ class MosaicEvx(StrictAttributes):
             wid = g["ENTITY"].map(dict(well_ids))
         else:
             wid = g["ENTITY"]
-        phase = (self.entities.set_index("ENTITY")["ENTITY_TYPE"].str.upper()
-                 .where(lambda s: s.isin(["OIL", "GAS"])))
+        types = self.entities.set_index("ENTITY")["ENTITY_TYPE"].str.upper()
+        phase = types.where(types.isin(["OIL", "GAS"]))
         hours = g["HOURS"]
         out = pd.DataFrame({
             "WELL_ID": wid, "DATE": g["DATE"], "OIL": g["OIL"], "GAS": g["GAS"], "WATER": g["WATER"],

@@ -209,3 +209,19 @@ def test_outlier_screening_failure_warns(monkeypatch):
     d = _single_well(1000.0 * (1 + 0.1 * t) ** -1.0)
     with pytest.warns(UserWarning, match="Outlier screening failed"):
         d.run_DCA()
+
+
+@pytest.mark.parametrize("attrs, message", [
+    ({"short_regime_eur_method": "trend_windw"}, "short_regime_eur_method must be"),
+    ({"b_prior_step": 0}, "b_prior_step must be positive"),
+    ({"b_prior_tolerance": -0.1}, "b_prior_tolerance must be"),
+])
+def test_invalid_fit_settings_raise_before_fitting(attrs, message):
+    # Raised inside a well's fit, these gave the well the backup decline without notice.
+    t = np.arange(24, dtype=float)
+    d = _single_well(1000.0 * (1 + 0.1 * t) ** -1.0)
+    d.backup_decline = True
+    for name, value in attrs.items():
+        setattr(d, name, value)
+    with pytest.raises(ValueError, match=message):
+        d.run_DCA()

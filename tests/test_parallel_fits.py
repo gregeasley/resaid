@@ -62,3 +62,30 @@ def test_fit_phases_subset_keeps_major_window():
 def test_fit_phases_rejects_unknown_phase():
     with pytest.raises(ValueError, match="unknown phase"):
         _fit(_wells(1), three_phase_fit_phases=["NGL"])
+
+
+def test_worker_warnings_are_raised_in_the_parent(monkeypatch):
+    # A fallback warning raised in a worker must reach the caller, as in a serial run. The
+    # stand-in pool runs each task here, under the "ignore" filter worker processes use
+    # (``_dca_worker_init``), so the patched screening failure applies to it.
+    import importlib
+    import warnings
+
+    dc_mod = importlib.import_module("resaid.dca.decline_curve")
+
+    class IgnoringPool:
+        def map(self, fn, items, chunksize=1):
+            out = []
+            for item in items:
+                with warnings.catch_warnings():
+                    dc_mod._dca_worker_init()
+                    out.append(fn(item))
+            return out
+
+    def broken(*args, **kwargs):
+        raise np.linalg.LinAlgError("singular")
+
+    monkeypatch.setattr(dc_mod, "_bonferroni_outlier_p", broken)
+    monkeypatch.setattr(dc_mod, "_dca_pool", lambda n_jobs: IgnoringPool())
+    with pytest.warns(UserWarning, match="Outlier screening failed"):
+        _fit(_wells(4), n_jobs=2)

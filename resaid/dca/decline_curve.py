@@ -1700,6 +1700,25 @@ class decline_curve(StrictAttributes):
         s["water_ratio"] = water_ratio
         return s
 
+    def _require_fit_settings(self):
+        """
+        Check fit settings before any well is fit. An invalid value raised inside a well's fit
+        would be caught there and give that well the backup decline without notice.
+        """
+        if self.b_prior_tolerance is not None:
+            self._b_prior_value(self.min_h_b, self.max_h_b)
+            tol = float(self.b_prior_tolerance)
+            if not (np.isfinite(tol) and tol >= 0):
+                raise ValueError(f"b_prior_tolerance must be a fraction >= 0 or None, not {self.b_prior_tolerance!r}")
+            step = float(self.b_prior_step)
+            if not (np.isfinite(step) and step > 0):
+                raise ValueError(f"b_prior_step must be positive, not {self.b_prior_step!r}")
+        if self.short_regime_eur_method not in ("trend_window", "previous_regime"):
+            raise ValueError(
+                "short_regime_eur_method must be 'trend_window' or 'previous_regime', "
+                f"not {self.short_regime_eur_method!r}"
+            )
+
     def _b_prior_value(self, b_min, b_max):
         """``b_prior`` (validated against the b bounds), or the bounds' midpoint when unset."""
         if self.b_prior is None:
@@ -2360,8 +2379,11 @@ class decline_curve(StrictAttributes):
             return self._fit_rows_serial(rows, progress)
         out = []
         log = self.STAT_FILE
-        for res, paths, adjusts, fails, text in got:
+        for res, paths, adjusts, fails, text, caught in got:
             out.append(res)
+            # Warnings raised in a worker (e.g. a fallback a fit took) are raised again here.
+            for category, message in caught:
+                warnings.warn(message, category, stacklevel=2)
             for k, v in paths.items():
                 self._dca_path_counts[k] = self._dca_path_counts.get(k, 0) + v
             for k, v in adjusts.items():
@@ -2386,7 +2408,7 @@ class decline_curve(StrictAttributes):
     def _worker_copy(self):
         """A picklable copy for worker processes: settings only, no data or open run log."""
         w = copy.copy(self)
-        d = w.__dict__
+        d = vars(w)
         for k, v in list(d.items()):
             if isinstance(v, pd.DataFrame):
                 d[k] = pd.DataFrame()
@@ -2410,12 +2432,13 @@ class decline_curve(StrictAttributes):
 
         Raises:
             ValueError: If ``dataframe`` or a required column name is unset, a
-                configured column is not in the data, or ``b_prior`` is outside
-                ``min_h_b``..``max_h_b``.
+                configured column is not in the data, or a fit setting is invalid
+                (``b_prior`` outside ``min_h_b``..``max_h_b``, ``b_prior_step`` not
+                positive, ``b_prior_tolerance`` negative, or an unknown
+                ``short_regime_eur_method``).
         """
         self._require_data()
-        if self.b_prior_tolerance is not None:
-            self._b_prior_value(self.min_h_b, self.max_h_b)     # raises before any fit
+        self._require_fit_settings()
         self.verbose = _verbose
         if self.verbose:
             print('Generating time index.', file=self.STAT_FILE, flush=True)
@@ -4847,7 +4870,11 @@ def _dca_worker_init():
 
 
 def _dca_worker_fit(task):
-    """Fit one grouped row; return (row, path counts, adjust counts, failures, run-log text)."""
+    """
+    Fit one grouped row; return (row, path counts, adjust counts, failures, run-log text,
+    warnings). The fit's ``UserWarning``s are returned as (category, message) so the parent
+    process can raise them; other warnings stay ignored (``_dca_worker_init``).
+    """
     key, blob, row = task
     dc = _WORKER_DC.get(key)
     if dc is None:
@@ -4858,9 +4885,13 @@ def _dca_worker_fit(task):
     dc._reset_dca_run_path_counts()
     dc.V_DCA_FAILURES = 0
     try:
-        res = dc.dca_params(row)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("ignore")
+            warnings.simplefilter("always", UserWarning)
+            res = dc.dca_params(row)
     finally:
         object.__setattr__(dc, "_stat_file", None)
     paths = {k: v for k, v in dc._dca_path_counts.items() if v}
     adjusts = {k: v for k, v in dc._legacy_adjust_counts.items() if v}
-    return res, paths, adjusts, dc.V_DCA_FAILURES, buf.getvalue()
+    relayed = [(w.category, str(w.message)) for w in caught if issubclass(w.category, UserWarning)]
+    return res, paths, adjusts, dc.V_DCA_FAILURES, buf.getvalue(), relayed

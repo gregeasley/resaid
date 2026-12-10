@@ -1,8 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.4.4
+
+### Upgrade notes
+- Wells with a step up too recent to fit (a short regime) change: their EUR target now comes
+  from the well's established trend (`short_regime_eur_method = "trend_window"`, the new
+  default). Set `short_regime_eur_method = "previous_regime"` for the 0.4.3 behavior.
+- Type-curve parameters (`tc_params`) change: their fits now use the `b_prior` selection too.
+  Set `b_prior_tolerance = None` for the previous type-curve fit (this also restores the
+  0.4.2 well fit).
+- `run_DCA()` raises `ValueError` for an unknown `short_regime_eur_method`, a `b_prior_step`
+  that is not positive or a negative `b_prior_tolerance` (see Fixed).
 
 ### Added
+- **Short-regime EUR from the well's trend** (`short_regime_eur_method`, default
+  `"trend_window"`). A step up too recent to fit was matched to the previous regime's EUR;
+  when that regime was itself a short-lived bump or an anomalous recent decline, the match
+  gave very steep declines that ignored the well's longer trend. Candidate windows before the
+  step (at least `trend_window_min_months` producing months, ending within
+  `trend_window_max_end_gap` months of the step) are now fit robustly on log rates with b
+  fixed, and the longest window scoring within `trend_window_tolerance` x the best (+
+  `trend_window_abs_tolerance`) is used: its curve after the window, less production since,
+  is the remaining volume the tail rate must reach. A remaining volume beyond the
+  terminal-decline curve takes the trend's current decline; one no larger than the tail rate
+  gets no match. Without a window, the previous-regime target is used. Also
+  `trend_window_trim` and `trend_window_grid`; `"previous_regime"` keeps the old method.
 - `MosaicEvx` (`resaid.evx`): reads Mosaic `.evx` exports. `production_for_dca()` gives
   monthly production in the `decline_curve` layout (WELL_ID, DATE, OIL, GAS, WATER, DAYSON,
   PHASE; optional `well_ids` map and `through` month; commingled entities take their
@@ -25,11 +47,22 @@
   fits they discard.
 
 ### Changed
+- `b_prior` b-factor selection (0.4.3) also applies to type-curve parameter fits, with `t0`
+  at the peak.
 - Outlier screening computes statsmodels' `outlier_test` Bonferroni p-values directly
   (`_bonferroni_outlier_p`) instead of through the formula API: same points kept (checked on
   3,000 random wells), about 50x faster. statsmodels is no longer imported by `decline_curve`.
 - `vect_generate_params_three_phase` builds one task per well and phase from a single groupby
   instead of filtering the full table per well.
+
+### Fixed
+- An unknown `short_regime_eur_method` (e.g. a misspelling), a `b_prior_step` of 0 or less, or
+  a negative `b_prior_tolerance` raised inside each well's fit, where the error was caught and
+  the well quietly got the backup decline (or NaN parameters). They now raise `ValueError`
+  when `run_DCA()` starts.
+- With `n_jobs` > 1, warnings raised in worker processes (e.g. a failed outlier screen or
+  short-regime solve) were dropped. Workers now return them and they are raised in the
+  calling process, as in a serial run.
 
 ## 0.4.3
 

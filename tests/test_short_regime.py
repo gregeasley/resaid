@@ -178,7 +178,10 @@ def test_trend_window_eur_is_the_trend_eur(fit_method):
     assert r.t0 == pytest.approx(len(y) - 2, abs=1e-6)
     x = np.arange(len(y), dtype=float)
     onset = d._short_regime_start(y)
-    i0, i1, qt, dt, _sc, _best = d._trend_window(x, y, onset, r.b)
+    assert onset is not None
+    win = d._trend_window(x, y, onset, r.b)
+    assert win is not None
+    i0, i1, qt, dt, _sc, _best = win
     t_after = np.arange(i1, i1 + DEFAULT_SOLVER_T_MAX_MONTHS, dtype=float)
     trend_rem = d.arps_decline(t_after, qt, dt, r.b, float(i0)).sum()
     produced = y[i1:len(y) - 2].sum() + 0.5 * y[len(y) - 2]
@@ -192,7 +195,11 @@ def test_trend_window_beyond_the_terminal_curve_takes_the_trend_decline():
     y = _bump_well(k=2.5)
     d, r = _params(y)
     x = np.arange(len(y), dtype=float)
-    i0, _i1, _qt, dt, _sc, _best = d._trend_window(x, y, d._short_regime_start(y), r.b)
+    onset = d._short_regime_start(y)
+    assert onset is not None
+    win = d._trend_window(x, y, onset, r.b)
+    assert win is not None
+    i0, _i1, _qt, dt, _sc, _best = win
     assert r.di == pytest.approx(dt / (1 + r.b * dt * (r.t0 - i0)), rel=0.05)
 
 
