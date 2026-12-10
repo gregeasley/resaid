@@ -43,7 +43,9 @@ def test_worker_processes_match_serial():
     serial, paths_s, fail_s = _fit(df)
     parallel, paths_p, fail_p = _fit(df, n_jobs=2)
     assert list(parallel.index) == list(serial.index)
-    np.testing.assert_allclose(parallel.to_numpy(), serial.to_numpy(), rtol=1e-9)
+    # rtol 1e-6, not tighter: an earlier test's Access ODBC connection changes this process's
+    # floating-point state (fits then differ by ~2e-8 relative from fresh worker processes).
+    np.testing.assert_allclose(parallel.to_numpy(), serial.to_numpy(), rtol=1e-6)
     assert paths_p == paths_s
     assert fail_p == fail_s
 

@@ -218,6 +218,19 @@ class decline_curve(StrictAttributes):
         # multiple of the previous regime's peak, the step is a new completion (recompletion to a
         # new zone, restimulation), not a workover, and no EUR match is applied.
         self.short_regime_max_ratio = 1.25
+        # Which EUR the short regime is matched to (``_short_regime_target``):
+        #   "trend_window"     (default) the well's established trend: the longest window that fits
+        #                      about as well as the best one (``trend_window_*``), extrapolated - so
+        #                      an earlier short-lived bump or a downtime recovery read as a regime
+        #                      does not set the EUR;
+        #   "previous_regime"  the latest fittable regime before the step (resaid < 2026-12).
+        self.short_regime_eur_method = "trend_window"
+        self.trend_window_min_months = 24      # producing months in a candidate window
+        self.trend_window_max_end_gap = 36     # a window must end within this many months of the step
+        self.trend_window_tolerance = 1.25     # eligible: score <= tolerance x best + abs_tolerance
+        self.trend_window_abs_tolerance = 0.02
+        self.trend_window_trim = 0.10          # share of worst log residuals left out of a score
+        self.trend_window_grid = 12            # candidate starts / ends every N months (and at regimes)
         # Three-phase mode: minor phases start their fit window where the major phase's does
         # (its first peak / latest regime), so a spike in a minor phase does not cut its fit to
         # a short recent window. Zero months and outliers are still screened per phase.
@@ -1173,9 +1186,106 @@ class decline_curve(StrictAttributes):
             return steps[-1]
         return None
 
+    def _trend_fit(self, x, y, b, dmin=None):
+        """
+        Robust (soft-L1) Arps fit of log rates with ``b`` fixed, from ``x[0]``, the decline at least
+        ``dmin`` (monthly nominal; ``None``: ``MIN_DECLINE_RATE``).
+        Returns ``(qi, di, score)``: score is the RMSE of the log residuals after leaving out the
+        worst ``trend_window_trim`` share.
+        """
+        t = np.asarray(x, dtype=float) - float(x[0])
+        ly = np.log(np.asarray(y, dtype=float))
+        bb = max(float(b), 0.0)
+
+        def model(p):
+            lq, d = p
+            if bb < 1e-6:
+                return lq - d * t
+            return lq - np.log1p(bb * d * t) / bb
+
+        lo = self.MIN_DECLINE_RATE if dmin is None else float(dmin)
+        f2 = 0.3 ** 2   # soft-L1 scale (log units)
+
+        def level(d):
+            # Robust (soft-L1) level for decline d by reweighting; elementwise numpy only, so the
+            # result is identical in worker processes (no BLAS / LAPACK thread effects).
+            base = ly + (d * t if bb < 1e-6 else np.log1p(bb * d * t) / bb)
+            lq = float(np.median(base))
+            for _ in range(30):
+                w = 1.0 / np.sqrt(1.0 + (base - lq) ** 2 / f2)
+                new = float(np.sum(w * base) / np.sum(w))
+                if abs(new - lq) < 1e-12:
+                    lq = new
+                    break
+                lq = new
+            r = base - lq
+            return lq, float(np.sum(2.0 * (np.sqrt(1.0 + r ** 2 / f2) - 1.0)))
+
+        hi = 2.0
+        if hi <= lo:
+            d_best = lo
+        else:
+            opt = minimize_scalar(lambda u: level(float(np.exp(u)))[1], bounds=(np.log(lo), np.log(hi)),
+                                  method="bounded", options={"xatol": 1e-7})
+            d_best = float(np.exp(opt.x))
+            if level(lo)[1] <= level(d_best)[1]:
+                d_best = lo
+        lq_best = level(d_best)[0]
+        r = np.sort(np.abs(model((lq_best, d_best)) - ly))
+        keep = r[: max(int(np.ceil(len(r) * (1.0 - float(self.trend_window_trim)))), 1)]
+        return float(np.exp(lq_best)), d_best, float(np.sqrt(np.mean(keep ** 2)))
+
+    def _trend_window(self, x_vals, y_vals, short, b, dmin=None):
+        """
+        The well's established trend before a short regime (``short``: its onset index): among
+        windows of positive months before the onset (starting at the first peak, a regime peak,
+        a restart after a gap or every ``trend_window_grid`` months; ending at a step onset, a
+        gap, a grid mark or the onset; at least ``trend_window_min_months`` months; ending
+        within ``trend_window_max_end_gap`` months of the onset), each fit with ``b`` fixed
+        (``_trend_fit``, ``dmin``), the longest whose score is within ``trend_window_tolerance`` x the best
+        (+ ``trend_window_abs_tolerance``), latest on ties.
+        Returns ``(i_start, i_end, qi, di, score, best)`` (indices into ``y_vals``, end
+        exclusive) or ``None``.
+        """
+        x = np.asarray(x_vals, dtype=float)[:short]
+        y = np.asarray(y_vals, dtype=float)[:short]
+        pos = np.where(np.isfinite(y) & (y > 0))[0]
+        n_min = int(self.trend_window_min_months)
+        if len(pos) < n_min:
+            return None
+        xp, yp = x[pos], y[pos]
+        grid = max(int(self.trend_window_grid), 1)
+        first = self._first_peak_index(yp)
+        steps = self._regime_steps(yp)
+        gaps = [i for i in range(1, len(xp)) if xp[i] - xp[i - 1] > 1.5]
+        starts = {first} | {pk for pk, _ok, _on in steps} | set(gaps) | set(range(first, len(yp), grid))
+        ends = {on for _pk, _ok, on in steps} | set(gaps) | set(range(n_min, len(yp) + 1, grid)) | {len(yp)}
+        onset_x = float(np.asarray(x_vals, dtype=float)[short])
+        cands = []
+        for a in sorted(starts):
+            for e in sorted(ends):
+                if e - a < n_min or onset_x - xp[e - 1] > float(self.trend_window_max_end_gap):
+                    continue
+                qi, di, sc = self._trend_fit(xp[a:e], yp[a:e], b, dmin)
+                cands.append((a, e, qi, di, sc))
+        if not cands:
+            return None
+        best = min(c[4] for c in cands)
+        ok = [c for c in cands if c[4] <= float(self.trend_window_tolerance) * best + float(self.trend_window_abs_tolerance)]
+        a, e, qi, di, sc = max(ok, key=lambda c: (c[1] - c[0], c[1]))
+        return int(pos[a]), int(pos[e - 1]) + 1, qi, di, sc, best
+
     def _short_regime_target(self, qi, di, b, x_vals, y_vals, short, t0=None):
         """
         EUR match for a regime too short to fit (``short``: its onset index).
+
+        ``short_regime_eur_method = "trend_window"`` (default): the EUR is the well's established
+        trend (``_trend_window``) - its production to the window's end plus the trend from there -
+        and the remaining volume the tail rate must reach is that EUR less everything produced
+        since the window's end (before the tail).  Returns ``(qi_tail, t0_tail, remaining,
+        di_trend_now)`` (the trend's decline at the tail, for a remaining volume out of reach).
+
+        ``"previous_regime"``: the description below.
 
         The previous regime's EUR is what it would have produced without the step: its actual
         production from the regime start (``_first_peak_index`` / ``_latest_regime_start``) up
@@ -1184,6 +1294,51 @@ class decline_curve(StrictAttributes):
         that EUR: less what it has produced before the current tail, it is the remaining
         volume the tail rate must reach. Returns ``(qi_tail, t0_tail, remaining)`` or ``None``.
         """
+        method = str(getattr(self, "short_regime_eur_method", "previous_regime") or "previous_regime")
+        if method not in ("trend_window", "previous_regime"):
+            raise ValueError(f"short_regime_eur_method must be 'trend_window' or 'previous_regime', not {method!r}")
+        if method == "trend_window":
+            tgt = self._trend_window_target(b, x_vals, y_vals, short)
+            if tgt is not None:
+                return tgt
+        return self._previous_regime_target(qi, di, b, x_vals, y_vals, short, t0)
+
+    def _tail_and_produced(self, x, y, good, since):
+        """``(qi_tail, t0_tail, produced)``: tail rate/time and production from index ``since`` before it."""
+        pos = np.where(good)[0]
+        tail = pos[-max(int(self.qi_tail_points), 1):]
+        if len(tail) == 0:
+            return None
+        qi_tail = float(np.mean(y[tail]))
+        t0_tail = float(np.mean(x[tail]))
+        new = (np.arange(len(y)) >= since) & good
+        produced = float(np.sum(y[new & (x < t0_tail)]) + 0.5 * np.sum(y[new & (x == t0_tail)]))
+        return qi_tail, t0_tail, produced
+
+    def _trend_window_target(self, b, x_vals, y_vals, short):
+        """The ``"trend_window"`` target of ``_short_regime_target``, or ``None`` with no window."""
+        x = np.asarray(x_vals, dtype=float)
+        y = np.asarray(y_vals, dtype=float)
+        good = np.isfinite(y) & (y > 0)
+        bb = max(float(b), 0.0) if np.isfinite(b) else 0.0
+        win = self._trend_window(x, y, short, bb)
+        if win is None:
+            return None
+        i0, i1, qt, dt, _sc, _best = win
+        t_start = float(x[i0])
+        t_after = np.arange(float(x[i1 - 1]) + 1.0, float(x[i1 - 1]) + 1.0 + DEFAULT_SOLVER_T_MAX_MONTHS, dtype=float)
+        trend_rem = float(np.sum(self.arps_decline(t_after, qt, dt, bb, t_start)))
+        got = self._tail_and_produced(x, y, good, i1)
+        if got is None or not np.isfinite(trend_rem):
+            return None
+        qi_tail, t0_tail, produced = got
+        if not (np.isfinite(qi_tail) and qi_tail > 0):
+            return None
+        dt_now = dt / (1.0 + bb * dt * max(t0_tail - t_start, 0.0))
+        return qi_tail, t0_tail, trend_rem - produced, max(float(dt_now), self.MIN_DECLINE_RATE)
+
+    def _previous_regime_target(self, qi, di, b, x_vals, y_vals, short, t0=None):
+        """The ``"previous_regime"`` target of ``_short_regime_target``."""
         x = np.asarray(x_vals, dtype=float)
         y = np.asarray(y_vals, dtype=float)
         good = np.isfinite(y) & (y > 0)
@@ -1193,15 +1348,12 @@ class decline_curve(StrictAttributes):
         t_after = np.arange(float(x[short]), float(x[short]) + DEFAULT_SOLVER_T_MAX_MONTHS, dtype=float)
         remaining_prev = float(np.sum(self.arps_decline(t_after, qi, di, b, t0)))
         eur_prev = produced_prev + remaining_prev
-        pos = np.where(good)[0]
-        tail = pos[-max(int(self.qi_tail_points), 1):]
-        if len(tail) == 0 or not np.isfinite(eur_prev) or eur_prev <= 0:
+        if not np.isfinite(eur_prev) or eur_prev <= 0:
             return None
-        qi_tail = float(np.mean(y[tail]))
-        t0_tail = float(np.mean(x[tail]))
-        # Produced in the new regime before the tail rate's time (half the month at t0).
-        new = (np.arange(len(y)) >= short) & good
-        produced = float(np.sum(y[new & (x < t0_tail)]) + 0.5 * np.sum(y[new & (x == t0_tail)]))
+        got = self._tail_and_produced(x, y, good, short)
+        if got is None:
+            return None
+        qi_tail, t0_tail, produced = got
         target = eur_prev - produced
         if not (np.isfinite(qi_tail) and qi_tail > 0 and target > qi_tail):
             return None
@@ -1210,17 +1362,33 @@ class decline_curve(StrictAttributes):
     def _short_regime_eur_match(self, qi, di, b, x_vals, y_vals, short, t0=None):
         """
         ``(qi, di, t0)`` for a regime too short to fit: IP from the current tail
-        (``qi_tail_points``), the previous regime's ``b``, and the decline that gives the
-        new regime the previous regime's EUR. ``None`` when it cannot be solved.
+        (``qi_tail_points``), the fitted ``b``, and the decline that reaches the
+        ``_short_regime_target`` remaining volume.  With the trend-window target, a remaining
+        volume beyond the terminal-decline curve takes the trend's current decline, and one too
+        small for any decline (at most the tail rate) is not matched.  ``None`` when it cannot
+        be solved (the L3M adjustment is used instead).
         """
         tgt = self._short_regime_target(qi, di, b, x_vals, y_vals, short, t0)
-        if tgt is None or not (np.isfinite(b) and b > 0):
+        if tgt is None:
             return None
-        qi_tail, t0_tail, target = tgt
+        qi_tail, t0_tail, target = tgt[:3]
+        di_trend = tgt[3] if len(tgt) > 3 else None
+        if di_trend is None and not (np.isfinite(b) and b > 0):
+            return None
+        bb = max(float(b), 0.0) if np.isfinite(b) else 0.0
+        if di_trend is not None:
+            if not np.isfinite(target) or target <= qi_tail:
+                return None
+            t_all = np.arange(0.0, DEFAULT_SOLVER_T_MAX_MONTHS, dtype=float)
+            at_floor = float(np.sum(self.arps_decline(t_all, qi_tail, self.MIN_DECLINE_RATE, bb, 0.0)))
+            if target >= at_floor:
+                return qi_tail, di_trend, t0_tail
+            if bb < 1e-6:
+                return self._exp_decline_for(qi_tail, target, t_all, t0_tail)
         Solver = _decline_solver_cls()
         try:
             _, _, _, di_new, _, _, _ = Solver(
-                qi=qi_tail, qf=None, de=None, dmin=self.MIN_DECLINE_RATE, b=float(b),
+                qi=qi_tail, qf=None, de=None, dmin=self.MIN_DECLINE_RATE, b=bb,
                 eur=target, t_max=DEFAULT_SOLVER_T_MAX_MONTHS,
             ).solve()
         except Exception as exc:  # noqa: BLE001 - reported; falls back to the L3M adjustment
@@ -1234,6 +1402,17 @@ class decline_curve(StrictAttributes):
         if not np.isfinite(di_new) or di_new <= 0:
             return None
         return qi_tail, max(di_new, self.MIN_DECLINE_RATE), t0_tail
+
+    def _exp_decline_for(self, qi, target, t_all, t0):
+        """``(qi, d, t0)``: the exponential decline whose monthly volumes over ``t_all`` sum to ``target``."""
+        lo, hi = self.MIN_DECLINE_RATE, 2.0
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            if float(np.sum(qi * np.exp(-mid * t_all))) > target:
+                lo = mid
+            else:
+                hi = mid
+        return qi, max(0.5 * (lo + hi), self.MIN_DECLINE_RATE), t0
 
     def _longest_mono_decreasing_span(self, y_vals):
         """Inclusive (start, end) indices of the longest positive, non-increasing run."""
